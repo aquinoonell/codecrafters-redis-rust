@@ -31,7 +31,7 @@ async fn handle(stream: TcpStream) -> std::io::Result<()> {
         let response = match args[0].to_uppercase().as_str() {
             "PING" => b"+PONG\r\n".to_vec(),
             "ECHO" => format!("${}\r\n{}\r\n", args[1].len(), args[1]).into_bytes(),
-            "SET" => b"OK".to_vec(),
+            "SET" => b"Ok".to_vec(),
             "GET" => format!("${}\r\n", args[0].len()).into_bytes().into(),
             _ => b"-ERR unknown command\r\n".to_vec(),
         };
