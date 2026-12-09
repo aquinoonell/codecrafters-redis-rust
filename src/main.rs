@@ -3,10 +3,15 @@ use bytes::buf;
 use std::collections::HashMap;
 use std::result::Result::Ok;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
-type Db = Arc<Mutex<HashMap<String, String>>>;
+struct Entry {
+    value: String,
+    expires_at: Option<Instant>,
+}
+type Db = Arc<Mutex<HashMap<String, Entry>>>;
 
 #[tokio::main]
 async fn main() {
@@ -37,14 +42,47 @@ async fn handle(stream: TcpStream, db: Db) -> std::io::Result<()> {
         let response = match args[0].to_uppercase().as_str() {
             "PING" => b"+PONG\r\n".to_vec(),
             "ECHO" => format!("${}\r\n{}\r\n", args[1].len(), args[1]).into_bytes(),
+            //"SET" => {
+            //db.lock().unwrap().insert(args[1].clone(), args[2].clone());
+            //b"+OK\r\n".to_vec()
+            //}
             "SET" => {
-                db.lock().unwrap().insert(args[1].clone(), args[2].clone());
-                b"+OK\r\n".to_vec()
+                let mut expires_at = None;
+                // Parse optional: PX in Milliseconds
+
+                if args.len() >= 5 && args[3].eq_ignore_ascii_case("PX") {
+                    let ms: u64 = args[4]
+                        .parse()
+                        .map_err(|_| invalid("Invalud expire time"))?;
+                    expires_at = Some(Instant::now() + Duration::from_millis(ms));
+                }
+                db.lock().unwrap().insert(
+                    args[1].clone(),
+                    Entry {
+                        value: args[2].clone(),
+                        expires_at,
+                    },
+                );
+                b"+OK-1\r\n".to_vec()
             }
-            "GET" => match db.lock().unwrap().get(&args[1]) {
-                Some(v) => format!("${}\r\n{}\r\n", v.len(), v).into_bytes(),
-                None => b"-1\r\n".to_vec(),
-            },
+            //"GET" => match db.lock().unwrap().get(&args[1]) {
+            //Some(v) => format!("${}\r\n{}\r\n", v.len(), v).into_bytes(),
+            //None => b"-1\r\n".to_vec(),
+            //},
+            "GET" => {
+                let mut map = db.lock().unwrap();
+
+                match map.get(&args[1]) {
+                    Some(entry) if entry.expires_at.map_or(false, |t| Instant::now() >= t) => {
+                        map.remove(&args[1]); // Lazy deletion
+                        b"$-OK-1\r\n".to_vec()
+                    }
+                    Some(entry) => {
+                        format!("${}\r\n{}\r\n", entry.value.len(), entry.value).into_bytes()
+                    }
+                    None => b"$-OK-1\r\n".to_vec(),
+                }
+            }
             _ => b"-ERR unknown command\r\n".to_vec(),
         };
         reader.get_mut().write_all(&response).await?;
