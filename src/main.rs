@@ -13,6 +13,11 @@ struct Entry {
     expires_at: Option<Instant>,
 }
 
+struct Range {
+    start: Value,
+    end: Value,
+}
+
 enum Value {
     Str(String),
     List(Vec<String>),
@@ -112,6 +117,13 @@ async fn handle(stream: TcpStream, db: Db) -> std::io::Result<()> {
                     _ => b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"
                         .to_vec(),
                 }
+            }
+            "LRANGE" => {
+                let mut map = db.lock().unwrap();
+                let entry = map.entry(args[1].clone()).or_insert_with(||  Range {
+                    start: Value::List(Vec::new()),
+                    end: None, 
+                })
             }
             _ => b"-ERR unknown command\r\n".to_vec(),
         };
