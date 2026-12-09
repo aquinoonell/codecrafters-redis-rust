@@ -1,9 +1,7 @@
 use std::time::{Duration, Instant};
 
 use crate::db::{Db, Entry, Value};
-use crate::protocol::{
-    array_of_bulk, bulk, error, integer, null_bulk, simple, WRONGTYPE,
-};
+use crate::protocol::{WRONGTYPE, array_of_bulk, bulk, error, integer, null_bulk, simple};
 
 pub fn execute(args: &[String], db: &Db) -> Vec<u8> {
     let Some(name) = args.first() else {
@@ -18,12 +16,15 @@ pub fn execute(args: &[String], db: &Db) -> Vec<u8> {
         "RPUSH" => rpush(args, db),
         "LRANGE" => lrange(args, db),
         "LPUSH" => lpush(args, db),
+        "LLEN" => llen(args, db),
         _ => error("ERR unknown command"),
     }
 }
 
 fn wrong_args(cmd: &str) -> Vec<u8> {
-    error(&format!("ERR wrong number of arguments for '{cmd}' command"))
+    error(&format!(
+        "ERR wrong number of arguments for '{cmd}' command"
+    ))
 }
 
 fn echo(args: &[String]) -> Vec<u8> {
@@ -120,8 +121,16 @@ fn lrange(args: &[String], db: &Db) -> Vec<u8> {
             ..
         }) => {
             let len = list.len() as i64;
-            let start = if start < 0 { (len + start).max(0) } else { start };
-            let stop = if stop < 0 { len + stop } else { stop.min(len - 1) };
+            let start = if start < 0 {
+                (len + start).max(0)
+            } else {
+                start
+            };
+            let stop = if stop < 0 {
+                len + stop
+            } else {
+                stop.min(len - 1)
+            };
 
             if start > stop || start >= len {
                 array_of_bulk(&[])
@@ -145,11 +154,22 @@ fn lpush(args: &[String], db: &Db) -> Vec<u8> {
 
     match &mut entry.value {
         Value::List(list) => {
-            for item in &args[2..]{
+            for item in &args[2..] {
                 list.insert(0, item.clone());
             }
             integer(list.len())
         }
         _ => error(WRONGTYPE),
+    }
+}
+fn llen(args: &[String], db: &Db) -> Vec<u8> {
+    let map = db.lock().unwrap();
+    match map.get(&args[1]) {
+        None => integer(0),
+        Some(Entry {
+            value: Value::List(list),
+            ..
+        }) => integer(list.len()),
+        Some(_) => error(WRONGTYPE),
     }
 }
