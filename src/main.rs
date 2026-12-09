@@ -80,7 +80,7 @@ async fn handle(stream: TcpStream, db: Db) -> std::io::Result<()> {
                     Some(entry) => {
                         format!("${}\r\n{}\r\n", entry.value.len(), entry.value).into_bytes()
                     }
-                    None => b"$-OK-1\r\n".to_vec(),
+                    None => b"$-OK\r\n".to_vec(),
                 }
             }
             _ => b"-ERR unknown command\r\n".to_vec(),
