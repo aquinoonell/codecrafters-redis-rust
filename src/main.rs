@@ -1,6 +1,7 @@
 #![allow(unused_imports)]
 use bytes::buf;
 use std::collections::HashMap;
+use std::f32::consts::E;
 use std::result::Result::Ok;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -8,9 +9,15 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
 struct Entry {
-    value: String,
+    value: Value,
     expires_at: Option<Instant>,
 }
+
+enum Value {
+    Str(String),
+    List(Vec<String>),
+}
+
 type Db = Arc<Mutex<HashMap<String, Entry>>>;
 
 #[tokio::main]
@@ -59,7 +66,7 @@ async fn handle(stream: TcpStream, db: Db) -> std::io::Result<()> {
                 db.lock().unwrap().insert(
                     args[1].clone(),
                     Entry {
-                        value: args[2].clone(),
+                        value: Value::Str(args[2].clone()),
                         expires_at,
                     },
                 );
@@ -71,16 +78,39 @@ async fn handle(stream: TcpStream, db: Db) -> std::io::Result<()> {
             //},
             "GET" => {
                 let mut map = db.lock().unwrap();
+                let expired = match map.get(&args[1]) {
+                    Some(e) => e.expires_at.is_some_and(|t| Instant::now() >= t),
+                    None => false,
+                };
+                if expired {
+                    map.remove(&args[1]);
+                }
 
                 match map.get(&args[1]) {
-                    Some(entry) if entry.expires_at.is_some_and(|t| Instant::now() >= t) => {
-                        map.remove(&args[1]); // Lazy deletion
-                        b"$-1\r\n".to_vec()
-                    }
-                    Some(entry) => {
-                        format!("${}\r\n{}\r\n", entry.value.len(), entry.value).into_bytes()
+                    Some(Entry {
+                        value: Value::Str(s),
+                        ..
+                    }) => format!("${}\r\n{}\r\n", s.len(), s).into_bytes(),
+                    Some(_) => {
+                        b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"
+                            .to_vec()
                     }
                     None => b"$-1\r\n".to_vec(),
+                }
+            }
+            "RPUSH" => {
+                let mut map = db.lock().unwrap();
+                let entry = map.entry(args[1].clone()).or_insert_with(|| Entry {
+                    value: Value::List(Vec::new()),
+                    expires_at: None,
+                });
+                match &mut entry.value {
+                    Value::List(list) => {
+                        list.extend(args[2..].iter().cloned());
+                        format!(":{}\r\n", list.len()).into_bytes()
+                    }
+                    _ => b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"
+                        .to_vec(),
                 }
             }
             _ => b"-ERR unknown command\r\n".to_vec(),
