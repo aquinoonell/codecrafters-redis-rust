@@ -163,6 +163,9 @@ fn lpush(args: &[String], db: &Db) -> Vec<u8> {
     }
 }
 fn llen(args: &[String], db: &Db) -> Vec<u8> {
+    if args.len() != 2 {
+        return wrong_args("llen");
+    }
     let map = db.lock().unwrap();
     match map.get(&args[1]) {
         None => integer(0),
