@@ -63,7 +63,7 @@ async fn handle(stream: TcpStream, db: Db) -> std::io::Result<()> {
                         expires_at,
                     },
                 );
-                b"+OK-1\r\n".to_vec()
+                b"+OK\r\n".to_vec()
             }
             //"GET" => match db.lock().unwrap().get(&args[1]) {
             //Some(v) => format!("${}\r\n{}\r\n", v.len(), v).into_bytes(),
