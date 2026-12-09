@@ -63,7 +63,7 @@ async fn handle(stream: TcpStream, db: Db) -> std::io::Result<()> {
                         expires_at,
                     },
                 );
-                b"+OK\r\n".to_vec()
+                b"+OK-1\r\n".to_vec()
             }
             //"GET" => match db.lock().unwrap().get(&args[1]) {
             //Some(v) => format!("${}\r\n{}\r\n", v.len(), v).into_bytes(),
@@ -73,14 +73,14 @@ async fn handle(stream: TcpStream, db: Db) -> std::io::Result<()> {
                 let mut map = db.lock().unwrap();
 
                 match map.get(&args[1]) {
-                    Some(entry) if entry.expires_at.map_or(false, |t| Instant::now() >= t) => {
+                    Some(entry) if entry.expires_at.is_some_and(|t| Instant::now() >= t) => {
                         map.remove(&args[1]); // Lazy deletion
-                        b"$-OK-1\r\n".to_vec()
+                        b"$-1\r\n".to_vec()
                     }
                     Some(entry) => {
                         format!("${}\r\n{}\r\n", entry.value.len(), entry.value).into_bytes()
                     }
-                    None => b"$-OK\r\n".to_vec(),
+                    None => b"$-1\r\n".to_vec(),
                 }
             }
             _ => b"-ERR unknown command\r\n".to_vec(),
