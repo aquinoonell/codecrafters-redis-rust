@@ -119,26 +119,38 @@ async fn handle(stream: TcpStream, db: Db) -> std::io::Result<()> {
 
                 let map = db.lock().unwrap();
                 match map.get(&args[1]) {
-                   None => b"*0\r\n".to_vec(),
-                   Some(Entry { value: Value::List(list), .. }) => {
-                       let len = list.len() as i64;
-                       let start = if start < 0 {(len + start).max(0)} else {start};
-                       let stop = if stop < 0 {len + stop } else {stop.min(len -1 )};
+                    None => b"*0\r\n".to_vec(),
+                    Some(Entry {
+                        value: Value::List(list),
+                        ..
+                    }) => {
+                        let len = list.len() as i64;
+                        let start = if start < 0 {
+                            (len + start).max(0)
+                        } else {
+                            start
+                        };
+                        let stop = if stop < 0 {
+                            len + stop
+                        } else {
+                            stop.min(len - 1)
+                        };
 
-                       if start > stop || start >= len {
-                           b"*0/r\n".to_vec()
-                       }else {
-                           let slice = &list[start as usize..=stop as usize];
-                           let mut out = format!("*{}\r\n", slice.len()).into_bytes();
-                           for item in slice {
-                               out.extend(format!("${}\r\n{}\r\n", item.len(), item).into_bytes());
-                           }
-                           out
-                       }
-                   }
-                    Some(_) => b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"
-                        .to_vec(),
-
+                        if start > stop || start >= len {
+                            b"*0\r\n".to_vec()
+                        } else {
+                            let slice = &list[start as usize..=stop as usize];
+                            let mut out = format!("*{}\r\n", slice.len()).into_bytes();
+                            for item in slice {
+                                out.extend(format!("${}\r\n{}\r\n", item.len(), item).into_bytes());
+                            }
+                            out
+                        }
+                    }
+                    Some(_) => {
+                        b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"
+                            .to_vec()
+                    }
                 }
             }
             _ => b"-ERR unknown command\r\n".to_vec(),
