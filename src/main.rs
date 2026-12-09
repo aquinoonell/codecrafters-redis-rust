@@ -1,7 +1,7 @@
 #![allow(unused_imports)]
 use bytes::buf;
+use core::slice;
 use std::collections::HashMap;
-use std::f32::consts::E;
 use std::result::Result::Ok;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -11,11 +11,6 @@ use tokio::net::{TcpListener, TcpStream};
 struct Entry {
     value: Value,
     expires_at: Option<Instant>,
-}
-
-struct Range {
-    start: Value,
-    end: Value,
 }
 
 enum Value {
@@ -119,11 +114,32 @@ async fn handle(stream: TcpStream, db: Db) -> std::io::Result<()> {
                 }
             }
             "LRANGE" => {
-                let mut map = db.lock().unwrap();
-                let entry = map.entry(args[1].clone()).or_insert_with(||  Range {
-                    start: Value::List(Vec::new()),
-                    end: None, 
-                })
+                let start: i64 = args[2].parse().map_err(|_| invalid("not an integer"))?;
+                let stop: i64 = args[3].parse().map_err(|_| invalid("not an integer"))?;
+
+                let map = db.lock().unwrap();
+                match map.get(&args[1]) {
+                   None => b"*0\r\n".to_vec(),
+                   Some(Entry { value: Value::List(list), .. }) => {
+                       let len = list.len() as i64;
+                       let start = if start < 0 {(len + start).max(0)} else {start};
+                       let stop = if stop < 0 {len + stop } else {stop.min(len -1 )};
+
+                       if start > stop || start >= len {
+                           b"*0/r\n".to_vec()
+                       }else {
+                           let slice = &list[start as usize..=stop as usize];
+                           let mut out = format!("*{}\r\n", slice.len()).into_bytes();
+                           for item in slice {
+                               out.extend(format!("${}\r\n{}\r\n", item.len(), item).into_bytes());
+                           }
+                           out
+                       }
+                   }
+                    Some(_) => b"-WRONGTYPE Operation against a key holding the wrong kind of value\r\n"
+                        .to_vec(),
+
+                }
             }
             _ => b"-ERR unknown command\r\n".to_vec(),
         };
