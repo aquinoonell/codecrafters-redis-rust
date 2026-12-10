@@ -16,6 +16,7 @@ pub fn execute(args: &[String], db: &Db) -> Vec<u8> {
         "RPUSH" => rpush(args, db),
         "LRANGE" => lrange(args, db),
         "LPUSH" => lpush(args, db),
+        "LPOP" => lpop(args, db),
         "LLEN" => llen(args, db),
         _ => error("ERR unknown command"),
     }
@@ -175,4 +176,49 @@ fn llen(args: &[String], db: &Db) -> Vec<u8> {
         }) => integer(list.len()),
         Some(_) => error(WRONGTYPE),
     }
+}
+fn lpop(args: &[String], db: &Db) -> Vec<u8> {
+    if args.len() < 2 || args.len() > 3 {
+        return wrong_args("lpop");
+    }
+
+    let count = if args.len() == 3 {
+        match args[2].parse::<usize>() {
+            Ok(n) => Some(n),
+            Err(_) => return error("ERR value is not an integer or out of range"),
+        }
+    } else {
+        None
+    };
+
+    let mut map = db.lock().unwrap();
+    let Some(entry) = map.get_mut(&args[1]) else {
+        return match count {
+            Some(_) => b"*-1\r\n".to_vec(),
+            None => null_bulk(),
+        };
+    };
+
+    let Value::List(list) = &mut entry.value else {
+        return error(WRONGTYPE);
+    };
+
+    let response = match count {
+        None => {
+            if list.is_empty() {
+                null_bulk()
+            } else {
+                bulk(&list.remove(0))
+            }
+        }
+        Some(n) => {
+            let n = n.min(list.len());
+            let popped: Vec<String> = list.drain(..n).collect();
+            array_of_bulk(&popped)
+        }
+    };
+    if list.is_empty() {
+        map.remove(&args[1]);
+    }
+    response
 }
