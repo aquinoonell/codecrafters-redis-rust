@@ -11,9 +11,28 @@ use crate::blocking::Waiters;
 use crate::db::{new_db, snapshot, Db};
 use crate::protocol::{error, simple, Resp};
 
+fn parse_port() -> u16 {
+    let args: Vec<String> = std::env::args().collect();
+    let mut i = 1;
+    while i < args.len() {
+        if args[i] == "--port" {
+            if let Some(port_str) = args.get(i + 1) {
+                if let Ok(port) = port_str.parse::<u16>() {
+                    return port;
+                }
+            }
+        }
+        i += 1;
+    }
+    6379
+}
+
 #[tokio::main]
 async fn main() {
-    let listener = TcpListener::bind("127.0.0.1:6379").await.unwrap();
+    let port = parse_port();
+    let addr = format!("127.0.0.1:{port}");
+    let listener = TcpListener::bind(&addr).await.unwrap();
+    println!("Listening on {addr}");
     let db: Db = new_db();
     let waiters = Waiters::new();
 
