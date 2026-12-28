@@ -1,115 +1,71 @@
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
-use tokio::net::TcpStream;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
+use tokio::sync::{oneshot, Notify};
 
-pub const WRONGTYPE: &str = "WRONGTYPE Operation against a key holding the wrong kind of value";
-
-/// A generic RESP value. Using this enum makes it easy to build nested
-/// replies (arrays of arrays), which the stream/transaction commands need.
-#[derive(Debug, Clone)]
-pub enum Resp {
-    Simple(String),
-    Error(String),
-    Integer(i64),
-    Bulk(String),
-    NullBulk,
-    NullArray,
-    Array(Vec<Resp>),
-    /// Pre-encoded RESP bytes, embedded as-is. Used by EXEC to nest a
-    /// queued command's already-encoded reply inside the result array
-    /// without needing to re-parse it back into a Resp.
-    Raw(Vec<u8>),
+/// Coordinates blocking commands (BLPOP, blocking XREAD) across connections.
+/// One instance is shared (via Arc) by every connection handler.
+#[derive(Default)]
+pub struct Waiters {
+    // Per list-key queue of clients blocked in BLPOP, oldest first.
+    list_waiters: Mutex<HashMap<String, VecDeque<oneshot::Sender<String>>>>,
+    // Per stream-key wake-up signal for blocking XREAD.
+    stream_notify: Mutex<HashMap<String, Arc<Notify>>>,
 }
 
-impl Resp {
-    pub fn encode(&self) -> Vec<u8> {
-        match self {
-            Resp::Simple(s) => format!("+{s}\r\n").into_bytes(),
-            Resp::Error(s) => format!("-{s}\r\n").into_bytes(),
-            Resp::Integer(n) => format!(":{n}\r\n").into_bytes(),
-            Resp::Bulk(s) => format!("${}\r\n{}\r\n", s.len(), s).into_bytes(),
-            Resp::NullBulk => b"$-1\r\n".to_vec(),
-            Resp::NullArray => b"*-1\r\n".to_vec(),
-            Resp::Raw(bytes) => bytes.clone(),
-            Resp::Array(items) => {
-                let mut out = format!("*{}\r\n", items.len()).into_bytes();
-                for item in items {
-                    out.extend(item.encode());
-                }
-                out
+impl Waiters {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Register as a BLPOP waiter for `key`. Returns a receiver that will
+    /// get the popped value once another client pushes to this key and
+    /// hands it directly to this waiter instead of storing it in the list.
+    pub fn register_list(&self, key: &str) -> oneshot::Receiver<String> {
+        let (tx, rx) = oneshot::channel();
+        self.list_waiters
+            .lock()
+            .unwrap()
+            .entry(key.to_string())
+            .or_default()
+            .push_back(tx);
+        rx
+    }
+
+    /// Pop the oldest *still-interested* waiter for `key`, skipping any
+    /// whose receiver was already dropped (e.g. it timed out). Used by
+    /// RPUSH/LPUSH to hand new elements straight to a blocked client,
+    /// bypassing the list entirely, so FIFO ordering across blocked
+    /// clients is preserved.
+    pub fn take_oldest_list_waiter(&self, key: &str) -> Option<oneshot::Sender<String>> {
+        let mut map = self.list_waiters.lock().unwrap();
+        let q = map.get_mut(key)?;
+        let waiter = loop {
+            let w = q.pop_front()?;
+            if !w.is_closed() {
+                break w;
             }
+            // Receiver already gave up (timed out) — discard and keep looking.
+        };
+        if q.is_empty() {
+            map.remove(key);
+        }
+        Some(waiter)
+    }
+
+    /// Get (or create) the wake-up signal for a stream key.
+    pub fn stream_notify(&self, key: &str) -> Arc<Notify> {
+        self.stream_notify
+            .lock()
+            .unwrap()
+            .entry(key.to_string())
+            .or_insert_with(|| Arc::new(Notify::new()))
+            .clone()
+    }
+
+    /// Wake every client blocked in XREAD on this stream key.
+    pub fn notify_stream(&self, key: &str) {
+        if let Some(n) = self.stream_notify.lock().unwrap().get(key) {
+            n.notify_waiters();
         }
     }
-}
-
-// ---------- legacy raw-byte helpers (kept so existing call sites still work) ----------
-
-pub fn simple(s: &str) -> Vec<u8> {
-    Resp::Simple(s.to_string()).encode()
-}
-
-pub fn error(s: &str) -> Vec<u8> {
-    Resp::Error(s.to_string()).encode()
-}
-
-pub fn integer(n: usize) -> Vec<u8> {
-    Resp::Integer(n as i64).encode()
-}
-
-pub fn integer_i64(n: i64) -> Vec<u8> {
-    Resp::Integer(n).encode()
-}
-
-pub fn bulk(s: &str) -> Vec<u8> {
-    Resp::Bulk(s.to_string()).encode()
-}
-
-pub fn null_bulk() -> Vec<u8> {
-    Resp::NullBulk.encode()
-}
-
-pub fn null_array() -> Vec<u8> {
-    Resp::NullArray.encode()
-}
-
-pub fn array_of_bulk(items: &[String]) -> Vec<u8> {
-    Resp::Array(items.iter().map(|s| Resp::Bulk(s.clone())).collect()).encode()
-}
-
-// ---------- Decoding ----------
-
-/// Parses one RESP array of bulk strings, e.g. *2\r\n$4\r\nECHO\r\n$4\r\nhey!\r\n
-/// Returns Ok(None) if the client closed the connection.
-pub async fn read_command(
-    reader: &mut BufReader<TcpStream>,
-) -> std::io::Result<Option<Vec<String>>> {
-    let mut line = String::new();
-    if reader.read_line(&mut line).await? == 0 {
-        return Ok(None);
-    }
-    let count: usize = line
-        .trim_end()
-        .strip_prefix('*')
-        .and_then(|n| n.parse().ok())
-        .ok_or_else(|| invalid("expected array"))?;
-
-    let mut args = Vec::with_capacity(count);
-    for _ in 0..count {
-        line.clear();
-        reader.read_line(&mut line).await?;
-        let len: usize = line
-            .trim_end()
-            .strip_prefix('$')
-            .and_then(|n| n.parse().ok())
-            .ok_or_else(|| invalid("expected bulk string"))?;
-
-        let mut buf = vec![0u8; len + 2];
-        reader.read_exact(&mut buf).await?;
-        buf.truncate(len);
-        args.push(String::from_utf8(buf).map_err(|_| invalid("not utf-8"))?);
-    }
-    Ok(Some(args))
-}
-
-pub fn invalid(msg: &str) -> std::io::Error {
-    std::io::Error::new(std::io::ErrorKind::InvalidData, msg.to_string())
 }
