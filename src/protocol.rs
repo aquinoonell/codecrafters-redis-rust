@@ -1,5 +1,4 @@
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
-use tokio::net::TcpStream;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt};
 
 pub const WRONGTYPE: &str = "WRONGTYPE Operation against a key holding the wrong kind of value";
 
@@ -55,6 +54,13 @@ pub fn integer(n: usize) -> Vec<u8> {
     Resp::Integer(n as i64).encode()
 }
 
+pub fn bulk_bytes(b: &[u8]) -> Vec<u8> {
+    let mut out = format!("${}\r\n", b.len()).into_bytes();
+    out.extend_from_slice(b);
+    out.extend_from_slice(b"\r\n");
+    out
+}
+
 pub fn integer_i64(n: i64) -> Vec<u8> {
     Resp::Integer(n).encode()
 }
@@ -79,8 +85,8 @@ pub fn array_of_bulk(items: &[String]) -> Vec<u8> {
 
 /// Parses one RESP array of bulk strings, e.g. *2\r\n$4\r\nECHO\r\n$4\r\nhey!\r\n
 /// Returns Ok(None) if the client closed the connection.
-pub async fn read_command(
-    reader: &mut BufReader<TcpStream>,
+pub async fn read_command<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
 ) -> std::io::Result<Option<Vec<String>>> {
     let mut line = String::new();
     if reader.read_line(&mut line).await? == 0 {

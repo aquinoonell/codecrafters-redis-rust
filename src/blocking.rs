@@ -1,25 +1,23 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
-use tokio::sync::{oneshot, Notify};
+use tokio::sync::{oneshot, watch};
 
 /// Coordinates blocking commands (BLPOP, blocking XREAD) across connections.
-/// One instance is shared (via Arc) by every connection handler.
-#[derive(Default)]
 pub struct Waiters {
     // Per list-key queue of clients blocked in BLPOP, oldest first.
     list_waiters: Mutex<HashMap<String, VecDeque<oneshot::Sender<String>>>>,
-    // Per stream-key wake-up signal for blocking XREAD.
-    stream_notify: Mutex<HashMap<String, Arc<Notify>>>,
+    // Bumped on every XADD; blocked XREADs re-check when it changes.
+    streams: watch::Sender<u64>,
 }
 
 impl Waiters {
     pub fn new() -> Arc<Self> {
-        Arc::new(Self::default())
+        Arc::new(Self {
+            list_waiters: Mutex::default(),
+            streams: watch::channel(0).0,
+        })
     }
 
-    /// Register as a BLPOP waiter for `key`. Returns a receiver that will
-    /// get the popped value once another client pushes to this key and
-    /// hands it directly to this waiter instead of storing it in the list.
     pub fn register_list(&self, key: &str) -> oneshot::Receiver<String> {
         let (tx, rx) = oneshot::channel();
         self.list_waiters
@@ -31,41 +29,24 @@ impl Waiters {
         rx
     }
 
-    /// Pop the oldest *still-interested* waiter for `key`, skipping any
-    /// whose receiver was already dropped (e.g. it timed out). Used by
-    /// RPUSH/LPUSH to hand new elements straight to a blocked client,
-    /// bypassing the list entirely, so FIFO ordering across blocked
-    /// clients is preserved.
-    pub fn take_oldest_list_waiter(&self, key: &str) -> Option<oneshot::Sender<String>> {
+    /// Hands `value` to the oldest client still blocked on `key`.
+    /// Gives the value back if nobody is waiting.
+    pub fn hand_off(&self, key: &str, mut value: String) -> Result<(), String> {
         let mut map = self.list_waiters.lock().unwrap();
-        let q = map.get_mut(key)?;
-        let waiter = loop {
-            let w = q.pop_front()?;
-            if !w.is_closed() {
-                break w;
+        while let Some(tx) = map.get_mut(key).and_then(|q| q.pop_front()) {
+            match tx.send(value) {
+                Ok(()) => return Ok(()),
+                Err(v) => value = v, // that client timed out; try the next
             }
-            // Receiver already gave up (timed out) — discard and keep looking.
-        };
-        if q.is_empty() {
-            map.remove(key);
         }
-        Some(waiter)
+        Err(value)
     }
 
-    /// Get (or create) the wake-up signal for a stream key.
-    pub fn stream_notify(&self, key: &str) -> Arc<Notify> {
-        self.stream_notify
-            .lock()
-            .unwrap()
-            .entry(key.to_string())
-            .or_insert_with(|| Arc::new(Notify::new()))
-            .clone()
+    pub fn watch_streams(&self) -> watch::Receiver<u64> {
+        self.streams.subscribe()
     }
 
-    /// Wake every client blocked in XREAD on this stream key.
-    pub fn notify_stream(&self, key: &str) {
-        if let Some(n) = self.stream_notify.lock().unwrap().get(key) {
-            n.notify_waiters();
-        }
+    pub fn notify_streams(&self) {
+        self.streams.send_modify(|n| *n += 1);
     }
 }

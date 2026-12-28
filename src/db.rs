@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -8,17 +9,57 @@ pub struct StreamEntry {
     pub fields: Vec<(String, String)>,
 }
 
+/// Sorted set: members kept ordered by (score, member).
+#[derive(Default)]
+pub struct ZSet {
+    pub members: Vec<(f64, String)>,
+}
+
+impl ZSet {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns true if the member is new (not merely re-scored).
+    pub fn insert(&mut self, member: String, score: f64) -> bool {
+        let added = !self.remove(&member);
+        let at = self
+            .members
+            .partition_point(|(s, m)| s.total_cmp(&score).then_with(|| m.cmp(&member)).is_lt());
+        self.members.insert(at, (score, member));
+        added
+    }
+
+    pub fn remove(&mut self, member: &str) -> bool {
+        match self.rank(member) {
+            Some(i) => {
+                self.members.remove(i);
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn rank(&self, member: &str) -> Option<usize> {
+        self.members.iter().position(|(_, m)| m == member)
+    }
+
+    pub fn score(&self, member: &str) -> Option<f64> {
+        self.rank(member).map(|i| self.members[i].0)
+    }
+}
+
 pub enum Value {
-    Str(String),
+    Str(Vec<u8>),
     List(Vec<String>),
     Stream(Vec<StreamEntry>),
+    ZSet(ZSet),
 }
 
 pub struct Entry {
     pub value: Value,
     pub expires_at: Option<Instant>,
-    /// Bumped on every write to this key. Used by WATCH/EXEC to detect
-    /// whether a watched key changed since it was watched.
+    /// Changes on every write to this key. Used by WATCH/EXEC.
     pub version: u64,
 }
 
@@ -28,20 +69,24 @@ pub fn new_db() -> Db {
     Arc::new(Mutex::new(HashMap::new()))
 }
 
-/// Bump the version counter of a key that was just mutated in place
-/// (e.g. a list that had elements pushed/popped on an existing Entry).
-/// For commands that replace the whole Entry (SET, INCR), compute the
-/// new version yourself as `old_version + 1` and set it directly instead.
+/// Versions are globally unique, so delete + recreate can't look "unchanged".
+pub fn next_version() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 pub fn touch(map: &mut HashMap<String, Entry>, key: &str) {
     if let Some(e) = map.get_mut(key) {
-        e.version += 1;
+        e.version = next_version();
     }
 }
 
-/// A snapshot of whether a key existed and, if so, its version — used by
-/// WATCH. Comparing on EXEC catches both "value changed" (version differs)
-/// and "key was created/deleted" (existed flag differs) even though a
-/// freshly created key also starts at version 0.
+pub fn purge_if_expired(map: &mut HashMap<String, Entry>, key: &str) {
+    if map.get(key).and_then(|e| e.expires_at).is_some_and(|t| Instant::now() >= t) {
+        map.remove(key);
+    }
+}
+
 pub fn snapshot(map: &HashMap<String, Entry>, key: &str) -> (bool, u64) {
     match map.get(key) {
         Some(e) => (true, e.version),
